@@ -261,8 +261,26 @@ def market_symbol(ticker: str) -> str:
     return f"${t}" if t in config.INDEX_TICKERS else t.replace(".", "/")
 
 
+def _retry_after_seconds(header_val: str | None, default: float = 2.0, cap: float = 5.0) -> float:
+    """Parse Retry-After (integer seconds or HTTP-date) and clamp so a huge value cannot stall the map."""
+    if not header_val:
+        return default
+    val = header_val.strip()
+    try:
+        secs = float(val)
+    except ValueError:
+        try:
+            from email.utils import parsedate_to_datetime
+            dt = parsedate_to_datetime(val)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            secs = (dt - datetime.now(timezone.utc)).total_seconds()
+        except Exception:
+            return default
+    return min(max(secs, 0.0), cap)
+
 def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes:
-    """The chain from Schwab: 60-90 day chunks with strikeCount + rate-limit pacing to prevent 502 and 429."""
+    """The chain from Schwab: single call on default 0-7d windows, chunked + paced on wide windows."""
     creds = load_credentials()
     if creds is None:
         raise AuthRequired("Schwab keys are not set")
@@ -270,8 +288,8 @@ def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes
     today = ny_today(as_of)
     lo, hi = dates or (today, today + timedelta(days=config.WINDOW_DAYS))
     sym = market_symbol(ticker)
+    wide_window = (hi - lo).days > 7
 
-    # 60-day chunks for indices ($NDX/$SPX) and 90-day chunks for ETFs/equities keep calls to 4-6 per year
     step = timedelta(days=60 if sym.startswith("$") else 90)
     merged_data = None
     cur_lo = lo
@@ -279,7 +297,7 @@ def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes
 
     while cur_lo <= hi:
         if not first_call:
-            _time.sleep(0.35)  # Pace requests (~2.8 req/sec) to stay under Schwab's 120 req/min rate limit
+            _time.sleep(0.35)
         first_call = False
 
         cur_hi = min(cur_lo + step, hi)
@@ -289,13 +307,12 @@ def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes
             fromDate=cur_lo.isoformat(),
             toDate=cur_hi.isoformat(),
         )
-        if sym.startswith("$") or dates is not None or (hi - lo).days > 30:
+        if wide_window:
             kwargs["strikeCount"] = 100
 
         r = client.option_chains(sym, **kwargs)
         if r.status_code == 429:
-            wait_s = int(r.headers.get("Retry-After", 2))
-            _time.sleep(wait_s)
+            _time.sleep(_retry_after_seconds(r.headers.get("Retry-After")))
             r = client.option_chains(sym, **kwargs)
 
         if r.status_code == 401:
