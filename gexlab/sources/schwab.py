@@ -261,22 +261,76 @@ def market_symbol(ticker: str) -> str:
     return f"${t}" if t in config.INDEX_TICKERS else t.replace(".", "/")
 
 
+def _retry_after_seconds(header_val: str | None, default: float = 2.0, cap: float = 5.0) -> float:
+    """Parse Retry-After (integer seconds or HTTP-date) and clamp so a huge value cannot stall the map."""
+    if not header_val:
+        return default
+    val = header_val.strip()
+    try:
+        secs = float(val)
+    except ValueError:
+        try:
+            from email.utils import parsedate_to_datetime
+            dt = parsedate_to_datetime(val)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            secs = (dt - datetime.now(timezone.utc)).total_seconds()
+        except Exception:
+            return default
+    return min(max(secs, 0.0), cap)
+
 def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes:
-    """The chain from Schwab: the map's 0 to 7 day window, or the expiries between dates=(from, to)."""
+    """The chain from Schwab: single call on default 0-7d windows, chunked + paced on wide windows."""
     creds = load_credentials()
     if creds is None:
         raise AuthRequired("Schwab keys are not set")
     client = _client(creds)
     today = ny_today(as_of)
     lo, hi = dates or (today, today + timedelta(days=config.WINDOW_DAYS))
-    r = client.option_chains(market_symbol(ticker), contractType="ALL", includeUnderlyingQuote=True,
-                             fromDate=lo.isoformat(), toDate=hi.isoformat())
-    if r.status_code == 401:
-        _drop_client()                           # re-read the sign-in file on the next try
-        raise AuthRequired(f"Schwab rejected the sign-in (401). {SIGN_IN_HINT}", status=401)
-    if r.status_code != 200:
-        raise SourceError(f"Schwab answered {r.status_code}", status=r.status_code)
-    return r.content
+    sym = market_symbol(ticker)
+    wide_window = (hi - lo).days > 7
+
+    step = timedelta(days=60 if sym.startswith("$") else 90)
+    merged_data = None
+    cur_lo = lo
+    first_call = True
+
+    while cur_lo <= hi:
+        if not first_call:
+            _time.sleep(0.35)
+        first_call = False
+
+        cur_hi = min(cur_lo + step, hi)
+        kwargs = dict(
+            contractType="ALL",
+            includeUnderlyingQuote=True,
+            fromDate=cur_lo.isoformat(),
+            toDate=cur_hi.isoformat(),
+        )
+        if wide_window:
+            kwargs["strikeCount"] = 100
+
+        r = client.option_chains(sym, **kwargs)
+        if r.status_code == 429:
+            _time.sleep(_retry_after_seconds(r.headers.get("Retry-After")))
+            r = client.option_chains(sym, **kwargs)
+
+        if r.status_code == 401:
+            _drop_client()
+            raise AuthRequired(f"Schwab rejected the sign-in (401). {SIGN_IN_HINT}", status=401)
+        if r.status_code != 200:
+            raise SourceError(f"Schwab answered {r.status_code}", status=r.status_code)
+
+        chunk = json.loads(r.content)
+        if merged_data is None:
+            merged_data = chunk
+        else:
+            merged_data.setdefault("callExpDateMap", {}).update(chunk.get("callExpDateMap", {}))
+            merged_data.setdefault("putExpDateMap", {}).update(chunk.get("putExpDateMap", {}))
+
+        cur_lo = cur_hi + timedelta(days=1)
+
+    return json.dumps(merged_data).encode("utf-8")
 
 
 def _creds_or_raise() -> SchwabCreds:

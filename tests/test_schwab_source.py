@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from gexlab import config, service
 from gexlab.engine.calendar import NY, TradingCalendar
 from gexlab.models import Chain, Spot
+from unittest.mock import MagicMock
 from gexlab.sources import schwab
 from gexlab.sources.base import SourceError
 
@@ -58,7 +59,8 @@ def keys(monkeypatch):
 
 # ---------------------------------------------------------------- parsing
 
-def test_parse_chain_maps_symbols_settlement_oi_and_iv():
+def test_parse_chain_maps_symbols_settlement_oi_and_iv(monkeypatch):
+    monkeypatch.setattr(config, "WINDOW_DAYS", 7) # to ensure the 7 day test passes when WINDOW_DAYS is past 7 days
     ch = schwab.parse_chain("SPX", payload(), AS_OF, CAL)
     by = {c.symbol: c for c in ch.contracts}
     assert ch.feed == "schwab" and ch.spot.price == 7010.0 and ch.oi_source == "schwab"
@@ -678,3 +680,120 @@ def test_quote_close_takes_the_regular_market_price_of_that_day(monkeypatch):
     monkeypatch.setattr(schwab, "_client", lambda c: type("C", (), {"quotes": lambda self, s, fields: _Resp(body)})())
     assert schwab.quote_close("NVDA", day) == 141.44
     assert schwab.quote_close("NVDA", day + timedelta(days=1)) is None     # a price from another session is not used
+
+def test_fetch_raw_chunks_wide_window_and_bounds_strikes(monkeypatch):
+    class FakeResp:
+        def __init__(self, status_code, body, headers=None):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.content = json.dumps(body).encode("utf-8")
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def option_chains(self, symbol, **kwargs):
+            self.calls.append((symbol, kwargs))
+            idx = len(self.calls)
+            return FakeResp(200, {
+                "status": "SUCCESS",
+                "callExpDateMap": {f"2027-0{idx}-15:30": {"28000.0": []}},
+                "putExpDateMap": {f"2027-0{idx}-15:30": {"27900.0": []}},
+            })
+
+    fake = FakeClient()
+    monkeypatch.setattr(config, "WINDOW_DAYS", 361)
+    monkeypatch.setattr(schwab, "load_credentials", lambda: ("key", "secret"))
+    monkeypatch.setattr(schwab, "_client", lambda creds: fake)
+    monkeypatch.setattr(schwab._time, "sleep", lambda s: None)
+
+    raw = schwab.fetch_raw("NDX", AS_OF)
+    merged = json.loads(raw)
+
+    assert len(fake.calls) == 6
+    assert all(sym == "$NDX" for sym, _ in fake.calls)
+    assert all(kw.get("strikeCount") == 100 for _, kw in fake.calls)
+    assert len(merged["callExpDateMap"]) == 6
+    assert len(merged["putExpDateMap"]) == 6
+
+def test_fetch_raw_default_window_sends_single_unbounded_request(monkeypatch):
+    class FakeResp:
+        status_code = 200
+        headers = {}
+        content = json.dumps({"status": "SUCCESS", "callExpDateMap": {}, "putExpDateMap": {}}).encode("utf-8")
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def option_chains(self, symbol, **kwargs):
+            self.calls.append((symbol, kwargs))
+            return FakeResp()
+
+    sleeps = []
+    fake = FakeClient()
+    monkeypatch.setattr(config, "WINDOW_DAYS", 7)
+    monkeypatch.setattr(schwab, "load_credentials", lambda: ("key", "secret"))
+    monkeypatch.setattr(schwab, "_client", lambda creds: fake)
+    monkeypatch.setattr(schwab._time, "sleep", lambda s: sleeps.append(s))
+
+    schwab.fetch_raw("SPX", AS_OF)
+
+    assert len(fake.calls) == 1
+    sym, kwargs = fake.calls[0]
+    assert sym == "$SPX"
+    assert "strikeCount" not in kwargs
+    assert sleeps == []
+
+@pytest.mark.parametrize("mode,expected", [
+    ("int_ok", 1.0),
+    ("int_clamped", 5.0),
+    ("http_date_future_clamped", 5.0),
+    ("http_date_past_clamped", 0.0),
+    ("malformed", 2.0),
+])
+def test_fetch_raw_retries_on_429_and_clamps_retry_after(monkeypatch, mode, expected):
+    from email.utils import format_datetime
+
+    now_utc = datetime.now(UTC)
+    headers_by_mode = {
+        "int_ok": "1",
+        "int_clamped": "120",
+        "http_date_future_clamped": format_datetime(now_utc + timedelta(seconds=120), usegmt=True),
+        "http_date_past_clamped": format_datetime(now_utc - timedelta(seconds=10), usegmt=True),
+        "malformed": "not-a-date-or-number",
+    }
+
+    class FakeResp:
+        def __init__(self, status_code, body=None, headers=None):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.content = json.dumps(body or {}).encode("utf-8")
+
+    class FakeClient:
+        def __init__(self):
+            self.attempts = 0
+
+        def option_chains(self, symbol, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                return FakeResp(429, headers={"Retry-After": headers_by_mode[mode]})
+            return FakeResp(200, {
+                "status": "SUCCESS",
+                "callExpDateMap": {"2026-11-23:3": {}},
+                "putExpDateMap": {},
+            })
+
+    sleeps = []
+    fake = FakeClient()
+    monkeypatch.setattr(config, "WINDOW_DAYS", 7)
+    monkeypatch.setattr(schwab, "load_credentials", lambda: ("key", "secret"))
+    monkeypatch.setattr(schwab, "_client", lambda creds: fake)
+    monkeypatch.setattr(schwab._time, "sleep", lambda s: sleeps.append(s))
+
+    raw = schwab.fetch_raw("QQQ", AS_OF)
+    data = json.loads(raw)
+
+    assert fake.attempts == 2
+    assert sleeps == [expected]
+    assert "2026-11-23:3" in data["callExpDateMap"]
